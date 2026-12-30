@@ -99,7 +99,7 @@ pipeline {
                 }
             }
         }
-        stage('Coverity Quality Gate (OWASP Check)') {
+        stage('SAST (Coverity)') { 
             when {
                 anyOf {
                     triggeredBy 'TimerTrigger' 
@@ -109,52 +109,71 @@ pipeline {
             steps {
                 withCredentials([file(credentialsId: 'coverity-credentials', variable: 'COV_AUTH_KEY')]) {
                     script {
-                        echo "🔍 Đang đối soát kết quả với Coverity View #${COV_VIEW_ID} (OWASP Web Top Ten)..."
-                        
-                        // Chờ server cập nhật và đồng bộ snapshot mới vào view
-                        sleep 10
+                        echo '--- [Step] Coverity SAST: Weak / Misuse Cryptography Test ---'
+                        sh "rm -rf idir coverity-report coverity_results.json crypto_defects.txt crypto-usage-reports"
 
-                        // Lấy thông tin user/key từ file auth-key
-                        def covUser = sh(script: "jq -r '.username // empty' \"\$COV_AUTH_KEY\" 2>/dev/null || echo ''", returnStdout: true).trim()
-                        def covPass = sh(script: "jq -r '.key // empty' \"\$COV_AUTH_KEY\" 2>/dev/null || echo ''", returnStdout: true).trim()
+                        // 1. Capture mã nguồn Java WebGoat
+                        sh "${COV_BIN}/coverity capture --project-dir . --dir idir"
 
-                        // Gọi API Coverity Connect v2
-                        def apiUrl = "${COV_URL}/api/v2/views/viewContents/${COV_VIEW_ID}?projectId=${COV_PROJECT_NAME}&rowCount=50"
-                        
-                        def response = sh(
-                            script: """
-                                curl -s -k -u "${covUser}:${covPass}" \\
-                                     -H "Accept: application/json" \\
-                                     "${apiUrl}"
-                            """,
-                            returnStdout: true
-                        ).trim()
+                        // 2. Liệt kê các checker liên quan đến Cryptography đang có trên Coverity 2026.9.0
+                        echo '--- [Info] Available Crypto Checkers (Coverity & Sigma) ---'
+                        sh "${COV_BIN}/cov-analyze --dir idir --list-checkers | grep -iE 'CRYPTO|HASH|CIPHER|TLS|SSL|RANDOM|KEY|RSA|JWT' || true"
 
-                        def jsonResult = new groovy.json.JsonSlurper().parseText(response)
-                        int totalDefects = (jsonResult.totalRows ?: 0) as Integer
-                        def issues = jsonResult.viewRows ?: []
+                        // 3. Phân tích với bộ checker bảo mật + bật tường minh RISKY_CRYPTO & Usage Report (CSV)
+                        sh """
+                            ${COV_BIN}/cov-analyze --dir idir \\
+                                --all --webapp-security \\
+                                -en RISKY_CRYPTO \\
+                                -en WEAK_PASSWORD_HASH \\
+                                --checker-option RISKY_CRYPTO:assume_fips_mode:false \\
+                                --checker-option RISKY_CRYPTO:usage_report:true \\
+                                --strip-path \$(pwd)
+                        """
 
-                        echo "📊 Kết quả từ View: Phát hiện ${totalDefects} lỗ hổng thỏa mãn bộ lọc."
+                        // 4. Kiểm tra file Crypto Usage Report (CSV) do Coverity sinh ra
+                        sh """
+                            mkdir -p crypto-usage-reports
+                            if find idir -iname "*crypto*.csv" | grep -q .; then
+                                find idir -iname "*crypto*.csv" -exec cp {} crypto-usage-reports/ \\;
+                                echo "✅ Đã tạo Crypto Usage Report (CSV):"
+                                ls -lh crypto-usage-reports/
+                            else
+                                echo "⚠️ Không tìm thấy file *crypto*.csv trong idir/"
+                            fi
+                        """
 
-                        if (totalDefects > 0) {
-                            echo "❌ ===================== [QUALITY GATE FAILED] ====================="
-                            echo "Danh sách lỗi OWASP Top 10 (Medium & High) cần khắc phục:"
-                            issues.take(15).each { item ->
-                                def cid = item.cid ?: 'N/A'
-                                def displayType = item.displayType ?: item.checkerName ?: 'Vulnerability'
-                                def impact = item.displayImpact ?: item.severity ?: 'UNKNOWN'
-                                def filePath = item.strippedMainEventFilePathname ?: item.mainEventFilePathname ?: 'N/A'
-                                echo "   • [CID: ${cid}] [${impact}] ${displayType} - File: ${filePath}"
-                            }
-                            if (totalDefects > 15) {
-                                echo "   ... và còn ${totalDefects - 15} lỗi khác."
-                            }
-                            echo "===================================================================="
-                            
-                            // Dừng toàn bộ pipeline ngay lập tức
-                            error("❌ Pipeline bị DỪNG do vi phạm Quality Gate: Có ${totalDefects} lỗi OWASP Top 10 (Medium/High) chưa khắc phục!")
-                        } else {
-                            echo "✅ [QUALITY GATE PASSED] Không có lỗi OWASP nào thuộc mức Medium/High."
+                        // 5. Commit kết quả lên Coverity Connect để xem hiển thị trên Web UI
+                        sh """
+                            ${COV_BIN}/cov-commit-defects --dir idir \\
+                                --url ${COV_URL} \\
+                                --stream ${COV_STREAM} \\
+                                --auth-key-file "\$COV_AUTH_KEY" \\
+                                --version "${COMMON_VERSION}" \\
+                                --description "WebGoat Weak/Misuse Crypto Test - Build ${env.BUILD_NUMBER}" 
+                        """
+
+                        // 6. Xuất báo cáo HTML & JSON v7
+                        sh "${COV_BIN}/cov-format-errors --dir idir --html-output coverity-report || true"
+                        sh "${COV_BIN}/cov-format-errors --dir idir --json-output-v7 coverity_results.json || true"
+
+                        // 7. Lọc và hiển thị ngay danh sách lỗi Weak/Misuse Cryptography trên Console Jenkins
+                        if (fileExists('coverity_results.json')) {
+                            def defectCount = sh(script: "jq '.issues | length' coverity_results.json", returnStdout: true).trim().toInteger()
+                            echo "📊 Tổng số defect Coverity phát hiện: ${defectCount}"
+
+                            sh '''
+                                jq -r '
+                                  .issues[]
+                                  | select(
+                                      (.checkerName | test("CRYPTO|HASH|CIPHER|TLS|SSL|RANDOM|JWT|PADDING|KEY"; "i"))
+                                      or ((.checkerProperties.cweCategory // "") | test("^(310|326|327|328|329|330|338|347|757|916)$"))
+                                    )
+                                  | "[\(.checkerName)] [CWE-\(.checkerProperties.cweCategory // "N/A")] [\(.checkerProperties.impact // "N/A")] \(.strippedMainEventFilePathname):\(.mainEventLineNumber) -> \(.events[] | select(.main == true) | .eventDescription)"
+                                ' coverity_results.json | tee crypto_defects.txt
+                            '''
+
+                            def cryptoCount = sh(script: "wc -l < crypto_defects.txt", returnStdout: true).trim()
+                            echo "🔐 Số lỗi liên quan đến Weak / Misuse Cryptography: ${cryptoCount}"
                         }
                     }
                 }
@@ -440,9 +459,9 @@ pipeline {
         */
     } 
 
-    post {
+   post {
         always {
-             archiveArtifacts artifacts: '*.log', allowEmptyArchive: true
+            archiveArtifacts artifacts: '*.log, crypto_defects.txt, coverity_results.json, crypto-usage-reports/*.csv, coverity-report/**', allowEmptyArchive: true
         }
     }
 }
