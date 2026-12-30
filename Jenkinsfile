@@ -163,12 +163,16 @@ pipeline {
 
                             sh '''
                                 jq -r '
-                                  .issues[]
+                                  (.issues // [])[]
                                   | select(
-                                      (.checkerName | test("CRYPTO|HASH|CIPHER|TLS|SSL|RANDOM|JWT|PADDING|KEY"; "i"))
-                                      or ((.checkerProperties.cweCategory // "") | test("^(310|326|327|328|329|330|338|347|757|916)$"))
+                                      ((.checkerName // "") | test("CRYPTO|HASH|CIPHER|TLS|SSL|RANDOM|JWT|PADDING|KEY"; "i"))
+                                      or (((.checkerProperties.cweCategory // "") | tostring) | test("^(310|326|327|328|329|330|338|347|757|916)$"))
                                     )
-                                  | "[\(.checkerName)] [CWE-\(.checkerProperties.cweCategory // "N/A")] [\(.checkerProperties.impact // "N/A")] \(.strippedMainEventFilePathname):\(.mainEventLineNumber) -> \(.events[] | select(.main == true) | .eventDescription)"
+                                  | "[" + (.checkerName // "N/A") + "] "
+                                    + "[CWE-" + ((.checkerProperties.cweCategory // "N/A") | tostring) + "] "
+                                    + "[" + (.checkerProperties.impact // "N/A") + "] "
+                                    + (.strippedMainEventFilePathname // "N/A") + ":" + ((.mainEventLineNumber // 0) | tostring)
+                                    + " -> " + (((.events // []) | map(select(.main == true) | .eventDescription) | first) // "N/A")
                                 ' coverity_results.json | tee crypto_defects.txt
                             '''
 
