@@ -62,47 +62,10 @@ pipeline {
         //         }
         //     }
         // }
-        
-        stage('SAST (Coverity)') { 
+        stage('SAST (Coverity)') {
             when {
                 anyOf {
-                    triggeredBy 'TimerTrigger' 
-                    expression { return params.FORCE_COVERITY == true }
-                }
-            }
-            steps {
-                withCredentials([file(credentialsId: 'coverity-credentials', variable: 'COV_AUTH_KEY')]) {
-                    script {
-                        echo '--- [Step] Synopsys Coverity SAST ---'
-                        sh "rm -rf idir coverity-report coverity_results.json"
-                        
-                        sh "${COV_BIN}/coverity capture --project-dir . --dir idir"
-                        sh "${COV_BIN}/cov-analyze --dir idir --all --webapp-security --strip-path \$(pwd)"
-
-                        sh """
-                            ${COV_BIN}/cov-commit-defects --dir idir \\
-                                --url ${COV_URL} \\
-                                --stream ${COV_STREAM} \\
-                                --auth-key-file "\$COV_AUTH_KEY" \\
-                                --version "${COMMON_VERSION}" \\
-                                --description "WebGoat Build ${env.BUILD_NUMBER}" 
-                        """
-                        
-                        sh "${COV_BIN}/cov-format-errors --dir idir --html-output coverity-report || true"
-                        sh "${COV_BIN}/cov-format-errors --dir idir --json-output-v7 coverity_results.json || true"
-                        
-                        if (fileExists('coverity_results.json')) {
-                            def defectCount = sh(script: "jq '.issues | length' coverity_results.json", returnStdout: true).trim().toInteger()
-                            echo "Coverity found: ${defectCount} defects"
-                        }
-                    }
-                }
-            }
-        }
-        stage('SAST (Coverity)') { 
-            when {
-                anyOf {
-                    triggeredBy 'TimerTrigger' 
+                    triggeredBy 'TimerTrigger'
                     expression { return params.FORCE_COVERITY == true }
                 }
             }
@@ -130,17 +93,17 @@ pipeline {
                                 --strip-path \$(pwd)
                         """
 
-                        // 4. Kiểm tra file Crypto Usage Report (CSV) do Coverity sinh ra
-                        sh """
+                        // 4. Gom file Crypto Usage Report (CSV) nếu Coverity có sinh ra
+                        sh '''
                             mkdir -p crypto-usage-reports
                             if find idir -iname "*crypto*.csv" | grep -q .; then
-                                find idir -iname "*crypto*.csv" -exec cp {} crypto-usage-reports/ \\;
+                                find idir -iname "*crypto*.csv" -exec cp -t crypto-usage-reports/ {} +
                                 echo "✅ Đã tạo Crypto Usage Report (CSV):"
                                 ls -lh crypto-usage-reports/
                             else
                                 echo "⚠️ Không tìm thấy file *crypto*.csv trong idir/"
                             fi
-                        """
+                        '''
 
                         // 5. Commit kết quả lên Coverity Connect để xem hiển thị trên Web UI
                         sh """
@@ -149,7 +112,7 @@ pipeline {
                                 --stream ${COV_STREAM} \\
                                 --auth-key-file "\$COV_AUTH_KEY" \\
                                 --version "${COMMON_VERSION}" \\
-                                --description "WebGoat Weak/Misuse Crypto Test - Build ${env.BUILD_NUMBER}" 
+                                --description "WebGoat Weak/Misuse Crypto Test - Build ${env.BUILD_NUMBER}"
                         """
 
                         // 6. Xuất báo cáo HTML & JSON v7
@@ -178,6 +141,63 @@ pipeline {
 
                             def cryptoCount = sh(script: "wc -l < crypto_defects.txt", returnStdout: true).trim()
                             echo "🔐 Số lỗi liên quan đến Weak / Misuse Cryptography: ${cryptoCount}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Coverity Quality Gate (OWASP Check)') {
+            when {
+                anyOf {
+                    triggeredBy 'TimerTrigger'
+                    expression { return params.FORCE_COVERITY == true }
+                }
+            }
+            steps {
+                withCredentials([file(credentialsId: 'coverity-credentials', variable: 'COV_AUTH_KEY')]) {
+                    script {
+                        echo "🔍 Đang đối soát kết quả với Coverity View #${COV_VIEW_ID} (OWASP Web Top Ten)..."
+                        sleep 10
+
+                        def covUser = sh(script: "jq -r '.username // empty' \"\$COV_AUTH_KEY\" 2>/dev/null || echo ''", returnStdout: true).trim()
+                        def covPass = sh(script: "jq -r '.key // empty' \"\$COV_AUTH_KEY\" 2>/dev/null || echo ''", returnStdout: true).trim()
+
+                        def apiUrl = "${COV_URL}/api/v2/views/viewContents/${COV_VIEW_ID}?projectId=${COV_PROJECT_NAME}&rowCount=50"
+
+                        def response = sh(
+                            script: """
+                                curl -s -k -u "${covUser}:${covPass}" \\
+                                     -H "Accept: application/json" \\
+                                     "${apiUrl}"
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        def jsonResult = new groovy.json.JsonSlurper().parseText(response)
+                        int totalDefects = (jsonResult.totalRows ?: 0) as Integer
+                        def issues = jsonResult.viewRows ?: []
+
+                        echo "📊 Kết quả từ View: Phát hiện ${totalDefects} lỗ hổng thỏa mãn bộ lọc."
+
+                        if (totalDefects > 0) {
+                            echo "⚠️ ===================== [QUALITY GATE WARNING - TEST MODE] ====================="
+                            echo "Danh sách lỗi OWASP Top 10 (Medium & High) cần khắc phục:"
+                            issues.take(15).each { item ->
+                                def cid = item.cid ?: 'N/A'
+                                def displayType = item.displayType ?: item.checkerName ?: 'Vulnerability'
+                                def impact = item.displayImpact ?: item.severity ?: 'UNKNOWN'
+                                def filePath = item.strippedMainEventFilePathname ?: item.mainEventFilePathname ?: 'N/A'
+                                echo "   • [CID: ${cid}] [${impact}] ${displayType} - File: ${filePath}"
+                            }
+                            if (totalDefects > 15) {
+                                echo "   ... và còn ${totalDefects - 15} lỗi khác."
+                            }
+                            echo "================================================================================"
+
+                            unstable("⚠️ Quality Gate phát hiện ${totalDefects} lỗi OWASP Top 10 (Medium/High) - Tiếp tục hoàn tất build để xem báo cáo.")
+                        } else {
+                            echo "✅ [QUALITY GATE PASSED] Không có lỗi OWASP nào thuộc mức Medium/High."
                         }
                     }
                 }
